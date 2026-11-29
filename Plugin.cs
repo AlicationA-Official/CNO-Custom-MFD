@@ -1,0 +1,213 @@
+using System;
+using System.Collections.Generic;
+using System.Security.Cryptography;
+using System.Text;
+using BepInEx;
+using BepInEx.Configuration;
+using BepInEx.Bootstrap;
+using CnoEvil.Config;
+using HarmonyLib;
+using UnityEngine;
+
+namespace CnoCustomMfd
+{
+    public enum CockpitMode { FollowCNO, KeepAircraft, PortalMFD }
+    public enum AircraftMode { UseDefault, FollowCNO, KeepAircraft, PortalMFD }
+    public enum FloatingPage { Off, TSD, RADAR, RWR, EOTS, SMS, NAV, HSI }
+
+    [BepInPlugin(Id, "CNO自定义MFD / CNO Custom MFD", "1.1.0")]
+    [BepInDependency("com.cnoevil.nuclearoption.overhaul", "1.1.6")]
+    [BepInDependency("com.bepis.bepinex.configurationmanager", BepInDependency.DependencyFlags.SoftDependency)]
+    public sealed class Plugin : BaseUnityPlugin
+    {
+        public const string Id = "com.cnocustommfd.nuclearoption";
+        internal static Plugin Instance { get; private set; }
+
+        private const string CockpitSection = "01 座舱";
+        private const string FloatingSection = "02 浮窗";
+        private static readonly (string, string) CockpitCategory = ("01 座舱", "01 Cockpit");
+        private static readonly (string, string) FloatingCategory = ("02 浮窗", "02 Floating Windows");
+        private readonly Dictionary<UnitDefinition, ConfigEntry<AircraftMode>> profiles =
+            new Dictionary<UnitDefinition, ConfigEntry<AircraftMode>>();
+        private readonly Dictionary<string, ConfigEntry<AircraftMode>> profileKeys =
+            new Dictionary<string, ConfigEntry<AircraftMode>>();
+        private ConfigEntry<CockpitMode> defaultMode;
+        private ConfigEntry<bool> floatingEnabled;
+        private ConfigEntry<KeyboardShortcut> toggleKey;
+        private ConfigEntry<float> opacity;
+        private PageSettings[] slots;
+        private MenuText menu;
+        private LayoutEditor editor;
+        private FloatingDisplay display;
+        private Harmony harmony;
+        private bool sessionVisible = true;
+
+        private void Awake()
+        {
+            var version = Chainloader.PluginInfos["com.cnoevil.nuclearoption.overhaul"].Metadata.Version;
+            if (version != new Version(1, 1, 6))
+            {
+                Logger.LogWarning("CNO自定义MFD targets CNO-EVIL 1.1.6. Found " + version);
+                return;
+            }
+
+            try
+            {
+                menu = new MenuText(Config, Logger);
+                defaultMode = Config.Bind(CockpitSection, "DefaultCockpitMode", CockpitMode.FollowCNO,
+                    menu.Describe(CockpitCategory, 20, ("默认座舱模式", "Default cockpit mode"),
+                        ("未指定座舱模式的机型会使用这项设置。", "Applies to aircraft without a cockpit override."),
+                        draw: DrawDefaultMode));
+                defaultMode.SettingChanged += (_, __) => CockpitPatches.RequestRefresh();
+                floatingEnabled = Config.Bind(FloatingSection, "ShowWindows", true,
+                    menu.Describe(FloatingCategory, 30, ("启用浮窗", "Show floating windows"),
+                        ("在座舱视角显示已选页面。", "Show the selected pages in the cockpit view.")));
+                toggleKey = Config.Bind(FloatingSection, "ToggleWindows", KeyboardShortcut.Empty,
+                    menu.Describe(FloatingCategory, 20, ("浮窗快捷键", "Toggle windows shortcut"),
+                        ("在飞行中临时显示或隐藏浮窗。", "Temporarily show or hide floating windows in flight.")));
+                opacity = Config.Bind(FloatingSection, "Opacity", 0.92f,
+                    menu.Describe(FloatingCategory, 10, ("浮窗不透明度", "Window opacity"),
+                        ("调整所有浮窗的不透明度。", "Adjust the opacity of all floating windows."),
+                        new AcceptableValueRange<float>(0.1f, 1f)));
+                slots = new PageSettings[7];
+                for (int i = 0; i < slots.Length; i++)
+                    slots[i] = new PageSettings(Config, menu, i);
+                editor = new LayoutEditor(Config, menu, slots);
+                display = new FloatingDisplay(transform, slots, editor, Logger);
+
+                Config.Bind(CockpitSection, "CurrentAircraft", false,
+                    menu.Describe(CockpitCategory, 10, ("当前机型", "Current aircraft"), ("", ""),
+                        draw: DrawAircraft, hideName: true));
+                Config.Bind(FloatingSection, "LayoutEditor", false,
+                    menu.Describe(FloatingCategory, 0, ("布局预览", "Layout preview"), ("", ""),
+                        draw: editor.Draw, hideName: true));
+
+                Instance = this;
+                harmony = new Harmony(Id);
+                CockpitPatches.Install(harmony);
+                Logger.LogInfo("CNO Custom MFD 1.1.0 loaded.");
+            }
+            catch (Exception ex)
+            {
+                harmony?.UnpatchSelf();
+                Instance = null;
+                Logger.LogError(ex);
+            }
+        }
+
+        private void DrawDefaultMode(ConfigEntryBase _)
+        {
+            string[] labels =
+            {
+                menu.Pick("跟随 CNO", "Follow CNO"),
+                menu.Pick("保留原机", "Keep Aircraft"),
+                menu.Pick("覆盖座舱", "Use PortalMFD")
+            };
+            var choice = (CockpitMode)GUILayout.SelectionGrid((int)defaultMode.Value, labels, 2);
+            if (choice != defaultMode.Value)
+                defaultMode.Value = choice;
+        }
+
+        internal CockpitMode ModeFor(Aircraft aircraft)
+        {
+            var profile = Profile(aircraft);
+            switch (profile?.Value ?? AircraftMode.UseDefault)
+            {
+                case AircraftMode.KeepAircraft: return CockpitMode.KeepAircraft;
+                case AircraftMode.PortalMFD: return CockpitMode.PortalMFD;
+                case AircraftMode.FollowCNO: return CockpitMode.FollowCNO;
+                default: return defaultMode.Value;
+            }
+        }
+
+        private ConfigEntry<AircraftMode> Profile(Aircraft aircraft)
+        {
+            if (!aircraft || !aircraft.definition)
+                return null;
+            var definition = aircraft.definition;
+            if (profiles.TryGetValue(definition, out var entry))
+                return entry;
+
+            string identity = definition.name + "|" +
+                (definition.unitPrefab ? definition.unitPrefab.name : definition.unitName);
+            if (!profileKeys.TryGetValue(identity, out entry))
+            {
+                string key;
+                using (var sha = SHA256.Create())
+                    key = BitConverter.ToString(sha.ComputeHash(Encoding.UTF8.GetBytes(identity))).Replace("-", "");
+
+                entry = Config.Bind("Aircraft profiles", key, AircraftMode.UseDefault,
+                    new ConfigDescription(identity, null, new ConfigurationManagerAttributes { Browsable = false }));
+                entry.SettingChanged += (_, __) => CockpitPatches.RequestRefresh();
+                profileKeys.Add(identity, entry);
+            }
+            profiles.Add(definition, entry);
+            return entry;
+        }
+
+        private void DrawAircraft(ConfigEntryBase _)
+        {
+            var aircraft = CockpitPatches.ViewAircraft;
+            var profile = Profile(aircraft);
+            if (profile == null)
+            {
+                GUILayout.Label(menu.Pick("进入座舱后可为当前机型设置覆盖方式。",
+                    "Enter a cockpit to set the mode for the current aircraft."));
+                return;
+            }
+
+            GUILayout.Label(menu.Pick("当前机型 · ", "Current aircraft · ") + aircraft.definition.unitName);
+            string[] labels =
+            {
+                menu.Pick("用默认", "Use Default"),
+                menu.Pick("跟随 CNO", "Follow CNO"),
+                menu.Pick("保留原机", "Keep Aircraft"),
+                menu.Pick("覆盖座舱", "Use PortalMFD")
+            };
+            int choice = GUILayout.SelectionGrid((int)profile.Value, labels, 2);
+            if (choice != (int)profile.Value)
+                profile.Value = (AircraftMode)choice;
+        }
+
+        private void LateUpdate()
+        {
+            if (Instance != this)
+                return;
+
+            menu.Update();
+            CockpitPatches.Refresh();
+            if (toggleKey.Value.MainKey != KeyCode.None && toggleKey.Value.IsDown() &&
+                !NuclearOption.MissionEditorScripts.InputFieldChecker.InsideInputField)
+                sessionVisible = !sessionVisible;
+
+            var camera = CameraStateManager.i;
+            var aircraft = CockpitPatches.ViewAircraft;
+            bool show = floatingEnabled.Value && sessionVisible && CnoEvilConfig.IsModActive &&
+                aircraft && !aircraft.disabled && camera && camera.currentState == camera.cockpitState;
+            display.Update(aircraft, show, opacity.Value);
+        }
+
+        private void OnDestroy()
+        {
+            if (Instance != this)
+                return;
+            display?.Dispose();
+            harmony?.UnpatchSelf();
+            CockpitPatches.Restore();
+            Instance = null;
+        }
+    }
+
+    // ConfigurationManager discovers this metadata by type and field name.
+    internal sealed class ConfigurationManagerAttributes
+    {
+        public bool? Browsable;
+        public bool? HideDefaultButton;
+        public bool? HideSettingName;
+        public int? Order;
+        public string Category;
+        public string Description;
+        public string DispName;
+        public Action<ConfigEntryBase> CustomDrawer;
+    }
+}
