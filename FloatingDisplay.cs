@@ -127,6 +127,7 @@ namespace CnoCustomMfd
             private readonly RectTransform rect;
             private RectTransform content;
             private PortalPage page;
+            private InstrumentPage instrument;
             private CameraFeed feed;
             private FloatingPage shown;
             private float logicalWidth;
@@ -162,10 +163,11 @@ namespace CnoCustomMfd
                     content.localScale = new Vector3(scale, scale, 1);
 
                     float now = Time.time;
-                    if (page != null && now >= nextTick)
+                    if (now >= nextTick)
                     {
                         nextTick = now + 0.1f;
-                        page.Tick(now);
+                        page?.Tick(now);
+                        instrument?.Refresh(host.Aircraft);
                     }
                     page?.FrameTick();
                     feed?.Update(host.Aircraft);
@@ -185,6 +187,7 @@ namespace CnoCustomMfd
                 var previousContent = content;
                 var previousPage = page;
                 page = null;
+                instrument = null;
                 feed = null;
                 logicalWidth = width;
                 shown = type;
@@ -199,7 +202,21 @@ namespace CnoCustomMfd
                         return;
                     }
 
-                    var id = (CnoEvilConfig.PortalMFDPage)Enum.Parse(typeof(CnoEvilConfig.PortalMFDPage), type.ToString());
+                    // CNO 1.1.7.1 retired SMS and HSI. Keep the saved window names and
+                    // render those instruments locally without taking over a cockpit slot.
+                    if (type == FloatingPage.SMS)
+                    {
+                        instrument = new StoresPage(content, host.Font);
+                        return;
+                    }
+                    if (type == FloatingPage.HSI)
+                    {
+                        instrument = new NavigationPage(content, host.Font);
+                        return;
+                    }
+
+                    if (!Enum.TryParse(type.ToString(), out CnoEvilConfig.PortalMFDPage id))
+                        throw new NotSupportedException("CNO-EVIL does not provide " + type);
                     page = host.CreateHmdPage(id, content, width, LogicalHeight);
                     if (page == null)
                         throw new InvalidOperationException("CNO did not supply this page.");
@@ -223,6 +240,7 @@ namespace CnoCustomMfd
             {
                 page?.Dispose();
                 page = null;
+                instrument = null;
                 feed = null;
                 if (content)
                 {

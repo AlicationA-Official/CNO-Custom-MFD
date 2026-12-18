@@ -17,15 +17,21 @@ $bep = Join-Path $GameDir 'BepInEx'
 
 if (!$CnoDllPath) {
     $plugins = Join-Path $bep 'plugins'
-    $CnoDllPath = Join-Path $plugins 'CNOEVIL.dll'
-    if (!(Test-Path -LiteralPath $CnoDllPath -PathType Leaf) -and (Test-Path -LiteralPath $plugins -PathType Container)) {
+    $CnoDllPath = Join-Path $plugins 'CNO-EVIL\CNOEVIL.dll'
+    if (Test-Path -LiteralPath $plugins -PathType Container) {
         $candidates = @(Get-ChildItem -LiteralPath $plugins -Recurse -File -Filter 'CNOEVIL.dll')
         if ($candidates.Count -gt 1) {
-            throw 'Multiple copies of CNOEVIL.dll found. Use -CnoDllPath to select CNO-EVIL 1.1.6.'
+            throw 'Multiple copies of CNOEVIL.dll found. Use -CnoDllPath to select CNO-EVIL 1.1.7.1.'
         }
         if ($candidates.Count -eq 1) {
             $CnoDllPath = $candidates[0].FullName
         }
+    }
+}
+if (Test-Path -LiteralPath $CnoDllPath -PathType Leaf) {
+    $cnoVersion = [Reflection.AssemblyName]::GetAssemblyName((Resolve-Path -LiteralPath $CnoDllPath).Path).Version
+    if ($cnoVersion -lt [version]'1.1.7.1') {
+        throw "Expected CNO-EVIL 1.1.7.1 or later, found $cnoVersion."
     }
 }
 
@@ -35,9 +41,11 @@ $references = @(
     'System.Core.dll'
     'netstandard.dll'
     'Assembly-CSharp.dll'
+    'UniTask.dll'
     'Mirage.dll'
     'UnityEngine.dll'
     'UnityEngine.CoreModule.dll'
+    'UnityEngine.PhysicsModule.dll'
     'UnityEngine.IMGUIModule.dll'
     'UnityEngine.InputLegacyModule.dll'
     'UnityEngine.TextRenderingModule.dll'

@@ -2,6 +2,8 @@ using System;
 using System.Collections.Generic;
 using System.Reflection;
 using System.Reflection.Emit;
+using System.Runtime.CompilerServices;
+using Cysharp.Threading.Tasks;
 using CnoEvil.Components;
 using CnoEvil.Config;
 using CnoEvil.Patches;
@@ -35,9 +37,10 @@ namespace CnoCustomMfd
 
         internal static void Install(Harmony harmony)
         {
+            Patch(harmony, typeof(BootHandler), "StartScreens", null, nameof(TrackScreenStartup));
             Patch(harmony, typeof(TacScreenPatches), "ApplyPreset", nameof(RememberScreen), nameof(ApplyPresetPolicy));
             Patch(harmony, typeof(TacScreenPortalMFD), "Initialize", null, nameof(PortalInstancePolicy));
-            Patch(harmony, typeof(TacScreenPortalMFD), "Update", null, nameof(PortalInstancePolicy));
+            Patch(harmony, typeof(TacScreenPortalMFD), "Update", null, nameof(PortalUpdatePolicy));
             Patch(harmony, typeof(HMDPortalPages), "CanShow", null, nameof(PortalInstancePolicy));
             Patch(harmony, typeof(CockpitAttitudeDisplay), "Update", null, nameof(AttitudePolicy));
 
@@ -135,6 +138,63 @@ namespace CnoCustomMfd
 
         private static IEnumerable<CodeInstruction> ApplyPresetPolicy(IEnumerable<CodeInstruction> il) =>
             ReplacePredicates(il, () => new[] { new CodeInstruction(OpCodes.Ldarg_1) });
+
+        // StartScreens launches one asynchronous fade per panel. The game clears
+        // IsBooting before those fades finish, so CNO can snapshot a zero alpha.
+        private sealed class Startup { internal int Pending; }
+        private static readonly ConditionalWeakTable<BootHandler, Startup> Startups =
+            new ConditionalWeakTable<BootHandler, Startup>();
+
+        private static async UniTask TrackFade(UniTask fade, BootHandler handler)
+        {
+            var startup = Startups.GetValue(handler, _ => new Startup());
+            startup.Pending++;
+            try { await fade; }
+            finally { startup.Pending--; }
+        }
+
+        private static bool StillStarting(bool booting, BootHandler handler) =>
+            booting || (!ReferenceEquals(handler, null) &&
+                Startups.TryGetValue(handler, out var startup) && startup.Pending > 0);
+
+        private static IEnumerable<CodeInstruction> TrackScreenStartup(IEnumerable<CodeInstruction> il)
+        {
+            var activate = AccessTools.Method(typeof(BootHandler), "ActivateWithDelay");
+            bool found = false;
+            foreach (var instruction in il)
+            {
+                yield return instruction;
+                if (!instruction.Calls(activate))
+                    continue;
+                // Pass the wrapped task to the game's existing Forget() exactly once.
+                yield return new CodeInstruction(OpCodes.Ldarg_0);
+                yield return new CodeInstruction(OpCodes.Call, AccessTools.Method(typeof(CockpitPatches), nameof(TrackFade)));
+                found = true;
+            }
+            if (!found)
+                throw new InvalidOperationException("BootHandler screen activation did not match.");
+        }
+
+        private static IEnumerable<CodeInstruction> PortalUpdatePolicy(
+            IEnumerable<CodeInstruction> il, MethodBase __originalMethod)
+        {
+            var type = typeof(TacScreenPortalMFD);
+            var isBooting = AccessTools.Method(type, "IsBooting");
+            var handler = AccessTools.Field(type, "_bootHandler");
+            bool found = false;
+            foreach (var instruction in PortalInstancePolicy(il, __originalMethod))
+            {
+                yield return instruction;
+                if (!instruction.Calls(isBooting))
+                    continue;
+                yield return new CodeInstruction(OpCodes.Ldarg_0);
+                yield return new CodeInstruction(OpCodes.Ldfld, handler);
+                yield return new CodeInstruction(OpCodes.Call, AccessTools.Method(typeof(CockpitPatches), nameof(StillStarting)));
+                found = true;
+            }
+            if (!found)
+                throw new InvalidOperationException("CNO-EVIL cockpit startup check did not match.");
+        }
 
         private static IEnumerable<CodeInstruction> PortalInstancePolicy(
             IEnumerable<CodeInstruction> il, MethodBase __originalMethod)

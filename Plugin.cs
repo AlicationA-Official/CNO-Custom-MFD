@@ -15,12 +15,14 @@ namespace CnoCustomMfd
     public enum AircraftMode { UseDefault, FollowCNO, KeepAircraft, PortalMFD }
     public enum FloatingPage { Off, TSD, RADAR, RWR, EOTS, SMS, NAV, HSI }
 
-    [BepInPlugin(Id, "CNO自定义MFD / CNO Custom MFD", "1.1.0")]
-    [BepInDependency("com.cnoevil.nuclearoption.overhaul", "1.1.6")]
+    [BepInPlugin(Id, "CNO自定义MFD / CNO Custom MFD", Version)]
+    [BepInDependency("com.cnoevil.nuclearoption.overhaul", CnoVersion)]
     [BepInDependency("com.bepis.bepinex.configurationmanager", BepInDependency.DependencyFlags.SoftDependency)]
     public sealed class Plugin : BaseUnityPlugin
     {
         public const string Id = "com.cnocustommfd.nuclearoption";
+        public const string Version = "1.3.1";
+        private const string CnoVersion = "1.1.7.1";
         internal static Plugin Instance { get; private set; }
 
         private const string CockpitSection = "01 座舱";
@@ -33,6 +35,7 @@ namespace CnoCustomMfd
             new Dictionary<string, ConfigEntry<AircraftMode>>();
         private ConfigEntry<CockpitMode> defaultMode;
         private ConfigEntry<bool> floatingEnabled;
+        private ConfigEntry<bool> showInThirdPerson;
         private ConfigEntry<KeyboardShortcut> toggleKey;
         private ConfigEntry<float> opacity;
         private PageSettings[] slots;
@@ -45,11 +48,8 @@ namespace CnoCustomMfd
         private void Awake()
         {
             var version = Chainloader.PluginInfos["com.cnoevil.nuclearoption.overhaul"].Metadata.Version;
-            if (version != new Version(1, 1, 6))
-            {
-                Logger.LogWarning("CNO自定义MFD targets CNO-EVIL 1.1.6. Found " + version);
-                return;
-            }
+            if (version != new Version(CnoVersion))
+                Logger.LogWarning($"Built for CNO-EVIL {CnoVersion}. Checking compatibility with {version}.");
 
             try
             {
@@ -61,7 +61,11 @@ namespace CnoCustomMfd
                 defaultMode.SettingChanged += (_, __) => CockpitPatches.RequestRefresh();
                 floatingEnabled = Config.Bind(FloatingSection, "ShowWindows", true,
                     menu.Describe(FloatingCategory, 30, ("启用浮窗", "Show floating windows"),
-                        ("在座舱视角显示已选页面。", "Show the selected pages in the cockpit view.")));
+                        ("显示已选的浮窗页面。", "Show the selected floating pages.")));
+                showInThirdPerson = Config.Bind(FloatingSection, "ShowInThirdPerson", false,
+                    menu.Describe(FloatingCategory, 25, ("第三人称显示浮窗", "Show windows in third person"),
+                        ("在跟随本机的追尾、环绕和掠过视角中也显示浮窗。",
+                            "Also show floating windows in chase, orbit, and flyby views of your own aircraft.")));
                 toggleKey = Config.Bind(FloatingSection, "ToggleWindows", KeyboardShortcut.Empty,
                     menu.Describe(FloatingCategory, 20, ("浮窗快捷键", "Toggle windows shortcut"),
                         ("在飞行中临时显示或隐藏浮窗。", "Temporarily show or hide floating windows in flight.")));
@@ -85,7 +89,7 @@ namespace CnoCustomMfd
                 Instance = this;
                 harmony = new Harmony(Id);
                 CockpitPatches.Install(harmony);
-                Logger.LogInfo("CNO Custom MFD 1.1.0 loaded.");
+                Logger.LogInfo("CNO Custom MFD " + Version + " loaded.");
             }
             catch (Exception ex)
             {
@@ -182,8 +186,18 @@ namespace CnoCustomMfd
 
             var camera = CameraStateManager.i;
             var aircraft = CockpitPatches.ViewAircraft;
+            var state = camera ? camera.currentState : null;
+            bool supportedView = state != null && state == camera.cockpitState;
+            if (state != null && showInThirdPerson.Value &&
+                (state == camera.chaseState || state == camera.orbitState || state == camera.TVState) &&
+                GameManager.GetLocalAircraft(out var localAircraft) && camera.followingUnit == localAircraft)
+            {
+                aircraft = localAircraft;
+                supportedView = true;
+            }
+
             bool show = floatingEnabled.Value && sessionVisible && CnoEvilConfig.IsModActive &&
-                aircraft && !aircraft.disabled && camera && camera.currentState == camera.cockpitState;
+                aircraft && !aircraft.disabled && supportedView;
             display.Update(aircraft, show, opacity.Value);
         }
 
