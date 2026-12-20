@@ -17,11 +17,12 @@ namespace CnoCustomMfd
 
     [BepInPlugin(Id, "CNO自定义MFD / CNO Custom MFD", Version)]
     [BepInDependency("com.cnoevil.nuclearoption.overhaul", CnoVersion)]
+    [BepInDependency(MouseAimHud.PluginId, BepInDependency.DependencyFlags.SoftDependency)]
     [BepInDependency("com.bepis.bepinex.configurationmanager", BepInDependency.DependencyFlags.SoftDependency)]
     public sealed class Plugin : BaseUnityPlugin
     {
         public const string Id = "com.cnocustommfd.nuclearoption";
-        public const string Version = "1.3.1";
+        public const string Version = "1.3.3";
         private const string CnoVersion = "1.1.7.1";
         internal static Plugin Instance { get; private set; }
 
@@ -89,6 +90,14 @@ namespace CnoCustomMfd
                 Instance = this;
                 harmony = new Harmony(Id);
                 CockpitPatches.Install(harmony);
+                if (Chainloader.PluginInfos.TryGetValue(MouseAimHud.PluginId, out var mouse) && mouse.Instance)
+                {
+                    var center = Config.Bind(FloatingSection, "MouseAimCenterStores", true,
+                        menu.Describe(FloatingCategory, 24, ("鼠标飞行 · 居中显示弹药和干扰物", "Mouse Aim Flight · Center ammo and countermeasures"),
+                            ("在 Mouse Aim Flight 的 F5 视角中保留中央武器显示。关闭后使用该模组的右上角面板。",
+                             "Keep centered weapon readouts in Mouse Aim Flight's F5 view. Turn off to use its corner panel.")));
+                    MouseAimHud.Install(mouse.Instance.GetType().Assembly, center, Logger);
+                }
                 Logger.LogInfo("CNO Custom MFD " + Version + " loaded.");
             }
             catch (Exception ex)
@@ -179,6 +188,7 @@ namespace CnoCustomMfd
                 return;
 
             menu.Update();
+            MouseAimHud.EndFrame();
             CockpitPatches.Refresh();
             if (toggleKey.Value.MainKey != KeyCode.None && toggleKey.Value.IsDown() &&
                 !NuclearOption.MissionEditorScripts.InputFieldChecker.InsideInputField)
@@ -206,6 +216,7 @@ namespace CnoCustomMfd
             if (Instance != this)
                 return;
             display?.Dispose();
+            MouseAimHud.Dispose();
             harmony?.UnpatchSelf();
             CockpitPatches.Restore();
             Instance = null;
