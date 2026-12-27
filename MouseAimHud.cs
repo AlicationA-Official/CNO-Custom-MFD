@@ -24,11 +24,14 @@ namespace CnoCustomMfd
         private static WeaponIndicator weapon;
         private static Image weaponIcon;
         private static readonly WeaponIconMask iconMask = new WeaponIconMask();
+        private static Image counterIcon;
+        private static readonly WeaponIconMask counterMask = new WeaponIconMask();
         private static CountermeasureIndicator counter;
-        private static Text counterAmmo;
+        private static Text counterName, counterAmmo;
         private static Graphic[] graphics;
         private static int lastDraw = -1;
         private static bool failed;
+        private static FieldInfo mouseInstance, wtView;
 
         internal static void Install(Assembly mouse, ConfigEntry<bool> option, ManualLogSource logger)
         {
@@ -55,6 +58,22 @@ namespace CnoCustomMfd
                     patches.Patch(AccessTools.Method(type, "Refresh", Type.EmptyTypes),
                         transpiler: new HarmonyMethod(typeof(MouseAimHud), nameof(IndicatorMode)));
                 patches.Patch(show, prefix: new HarmonyMethod(typeof(MouseAimHud), nameof(BeforeCornerPanel)));
+                var draw = AccessTools.Method(controller, "DrawHud", Type.EmptyTypes);
+                if (draw != null)
+                    patches.Patch(draw, prefix: new HarmonyMethod(typeof(MouseAimHud), nameof(AllowMouseOverlay)));
+                try
+                {
+                    mouseInstance = AccessTools.Field(controller, "I");
+                    wtView = AccessTools.Field(controller, "WtView");
+                    if (mouseInstance?.IsStatic != true || wtView?.FieldType != typeof(bool) || wtView.IsStatic)
+                        throw new MissingMemberException("Mouse Aim Flight view state unavailable");
+                    patches.Patch(AccessTools.Method(typeof(CombatHUD), "ShowWeaponStation", new[] { typeof(WeaponStation) }),
+                        transpiler: new HarmonyMethod(typeof(MouseAimHud), nameof(RangeLadder)));
+                }
+                catch (Exception ex)
+                {
+                    logger?.LogWarning("F5 range scale patch unavailable: " + ex);
+                }
                 logger?.LogInfo("Mouse Aim Flight HUD compatibility active.");
             }
             catch (Exception ex)
@@ -62,6 +81,46 @@ namespace CnoCustomMfd
                 Dispose();
                 logger?.LogWarning("Mouse Aim Flight HUD compatibility unavailable: " + ex);
             }
+        }
+
+        private static bool UseRangeLadder(CombatHUD hud, WeaponStation station)
+        {
+            if (station == null) return false;
+            var info = station.WeaponInfo;
+            if (!info || !info.glideBomb) return false;
+            var controller = mouseInstance.GetValue(null);
+            if (controller == null || !(bool)wtView.GetValue(controller)) return false;
+            var camera = CameraStateManager.i;
+            return camera && camera.currentState == camera.chaseState && hud.aircraft &&
+                camera.followingUnit == hud.aircraft && GameManager.GetLocalAircraft(out var local) &&
+                local == hud.aircraft;
+        }
+
+        // Match the physical HUD's glide-bomb selection after the turret check.
+        // Keep the game's own reticle lifecycle, target data and visibility rules.
+        private static IEnumerable<CodeInstruction> RangeLadder(
+            IEnumerable<CodeInstruction> instructions, ILGenerator generator)
+        {
+            var code = new List<CodeInstruction>(instructions);
+            var boresight = AccessTools.Field(typeof(WeaponInfo), "boresight");
+            var missileUI = AccessTools.Field(typeof(CombatHUD), "MissileUI");
+            int start = code.FindIndex(i => i.LoadsField(boresight)) - 2;
+            int target = code.FindIndex(i => i.LoadsField(missileUI)) - 1;
+            if (start < 0 || target <= start || code[start].opcode != OpCodes.Ldarg_1 ||
+                !code[start + 1].LoadsField(AccessTools.Field(typeof(WeaponStation), "WeaponInfo")) ||
+                code[target].opcode != OpCodes.Ldarg_0)
+                throw new InvalidOperationException("Unrecognized classic HUD reticle selection");
+            var label = generator.DefineLabel();
+            code[target].labels.Add(label);
+            var first = new CodeInstruction(OpCodes.Ldarg_0);
+            first.labels.AddRange(code[start].labels);
+            code[start].labels.Clear();
+            code.InsertRange(start, new[] {
+                first, new CodeInstruction(OpCodes.Ldarg_1),
+                new CodeInstruction(OpCodes.Call, AccessTools.Method(typeof(MouseAimHud), nameof(UseRangeLadder))),
+                new CodeInstruction(OpCodes.Brtrue, label)
+            });
+            return code;
         }
 
         // Only our two components need the legacy refresh path. Never write the
@@ -88,6 +147,7 @@ namespace CnoCustomMfd
 
         private static bool BeforeCornerPanel(ref GameObject ___weaponPanelShown)
         {
+            if (ThirdPersonHud.Hidden) return false;
             if (failed || !centered.Value || PlayerSettings.hudWeapons != 0) return true;
             try
             {
@@ -106,8 +166,20 @@ namespace CnoCustomMfd
                 float scale = Mathf.Min(Screen.width / 2560f, Screen.height / 1600f);
                 root.localScale = Vector3.one * (scale / Mathf.Max(0.001f, Mathf.Abs(parent.lossyScale.x)));
                 weapon.Refresh();
+                // Legacy WeaponIndicator compares shortName before refreshing its
+                // sprite. JATO_F and JATO_R both have an empty shortName.
+                var info = aircraft.weaponManager.currentWeaponStation?.WeaponInfo;
+                if (info && info.weaponIcon)
+                {
+                    if (weaponIcon.sprite != info.weaponIcon) weaponIcon.sprite = info.weaponIcon;
+                    weaponIcon.enabled = true;
+                }
+                else weaponIcon.enabled = false;
                 iconMask.Update(weaponIcon, log);
                 counter.Refresh();
+                // Legacy Refresh sets the jammer sprite but only enables the image for flares.
+                if (counterName.text == "JAMMER" && counterIcon.sprite) counterIcon.enabled = true;
+                counterMask.Update(counterIcon, log);
                 foreach (var graphic in graphics)
                     if (graphic.color == Color.green) graphic.color = Color.white;
                 lastDraw = Time.frameCount;
@@ -150,6 +222,7 @@ namespace CnoCustomMfd
             icon.raycastTarget = false;
             icon.enabled = false;
             if (typeof(T) == typeof(WeaponIndicator)) weaponIcon = icon;
+            else counterIcon = icon;
             AccessTools.Field(typeof(T), prefix + "Image").SetValue(app, icon);
             foreach (var label in new[] { "Name", "Ammo" })
             {
@@ -162,7 +235,11 @@ namespace CnoCustomMfd
                 text.resizeTextMaxSize = 27;
                 text.alignment = align;
                 text.raycastTarget = false;
-                if (typeof(T) == typeof(CountermeasureIndicator) && label == "Ammo") counterAmmo = text;
+                if (typeof(T) == typeof(CountermeasureIndicator))
+                {
+                    if (label == "Ammo") counterAmmo = text;
+                    else counterName = text;
+                }
                 AccessTools.Field(typeof(T), prefix + label).SetValue(app, text);
             }
             return app;
@@ -178,9 +255,13 @@ namespace CnoCustomMfd
             return rect;
         }
 
+        // Mouse Aim Flight paints its aim ring and status lines via OnGUI,
+        // outside the flight canvas. Leave camera and flight input untouched.
+        private static bool AllowMouseOverlay() => !ThirdPersonHud.Hidden;
+
         internal static void EndFrame()
         {
-            if (root && lastDraw != Time.frameCount && root.gameObject.activeSelf)
+            if (root && (ThirdPersonHud.Hidden || lastDraw != Time.frameCount) && root.gameObject.activeSelf)
                 root.gameObject.SetActive(false);
         }
 
@@ -193,9 +274,12 @@ namespace CnoCustomMfd
             }
             root = null;
             iconMask.Clear();
+            counterMask.Clear();
             weaponIcon = null;
+            counterIcon = null;
             weapon = null;
             counter = null;
+            counterName = null;
             counterAmmo = null;
             graphics = null;
             owner = null;

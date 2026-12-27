@@ -39,7 +39,12 @@ namespace CnoCustomMfd
         {
             Patch(harmony, typeof(BootHandler), "StartScreens", null, nameof(TrackScreenStartup));
             Patch(harmony, typeof(TacScreenPatches), "ApplyPreset", nameof(RememberScreen), nameof(ApplyPresetPolicy));
-            Patch(harmony, typeof(TacScreenPortalMFD), "Initialize", null, nameof(PortalInstancePolicy));
+            // 1.1.9 builds the screen in stages. ApplyPreset and Update still
+            // select the preset, but only older versions also check it here.
+            var initialize = AccessTools.Method(typeof(TacScreenPortalMFD), "Initialize");
+            if (initialize != null && PatchProcessor.GetOriginalInstructions(initialize)
+                .Exists(instruction => instruction.Calls(PortalPredicate)))
+                Patch(harmony, typeof(TacScreenPortalMFD), "Initialize", null, nameof(PortalInstancePolicy));
             Patch(harmony, typeof(TacScreenPortalMFD), "Update", null, nameof(PortalUpdatePolicy));
             Patch(harmony, typeof(HMDPortalPages), "CanShow", null, nameof(PortalInstancePolicy));
             Patch(harmony, typeof(CockpitAttitudeDisplay), "Update", null, nameof(AttitudePolicy));

@@ -7,6 +7,7 @@ using BepInEx.Configuration;
 using BepInEx.Bootstrap;
 using CnoEvil.Config;
 using HarmonyLib;
+using NuclearOption.PhysicalHUD;
 using UnityEngine;
 
 namespace CnoCustomMfd
@@ -22,7 +23,7 @@ namespace CnoCustomMfd
     public sealed class Plugin : BaseUnityPlugin
     {
         public const string Id = "com.cnocustommfd.nuclearoption";
-        public const string Version = "1.3.3";
+        public const string Version = "1.4.1";
         private const string CnoVersion = "1.1.7.1";
         internal static Plugin Instance { get; private set; }
 
@@ -49,8 +50,7 @@ namespace CnoCustomMfd
         private void Awake()
         {
             var version = Chainloader.PluginInfos["com.cnoevil.nuclearoption.overhaul"].Metadata.Version;
-            if (version != new Version(CnoVersion))
-                Logger.LogWarning($"Built for CNO-EVIL {CnoVersion}. Checking compatibility with {version}.");
+            Logger.LogInfo($"Checking HUD and cockpit compatibility with CNO-EVIL {version}.");
 
             try
             {
@@ -78,7 +78,8 @@ namespace CnoCustomMfd
                 for (int i = 0; i < slots.Length; i++)
                     slots[i] = new PageSettings(Config, menu, i);
                 editor = new LayoutEditor(Config, menu, slots);
-                display = new FloatingDisplay(transform, slots, editor, Logger);
+                var ranges = new DisplayRanges(Config, menu, FloatingCategory);
+                display = new FloatingDisplay(transform, slots, editor, ranges, Logger);
 
                 Config.Bind(CockpitSection, "CurrentAircraft", false,
                     menu.Describe(CockpitCategory, 10, ("当前机型", "Current aircraft"), ("", ""),
@@ -89,7 +90,18 @@ namespace CnoCustomMfd
 
                 Instance = this;
                 harmony = new Harmony(Id);
-                CockpitPatches.Install(harmony);
+                try
+                {
+                    CockpitPatches.Install(harmony);
+                }
+                catch (Exception ex)
+                {
+                    // Roll back the cockpit changes as a group. Floating pages
+                    // and Mouse Aim Flight do not need any of those patches.
+                    harmony.UnpatchSelf();
+                    harmony = null;
+                    Logger.LogWarning("Cockpit overrides unavailable. Keeping HUD windows active. " + ex);
+                }
                 if (Chainloader.PluginInfos.TryGetValue(MouseAimHud.PluginId, out var mouse) && mouse.Instance)
                 {
                     var center = Config.Bind(FloatingSection, "MouseAimCenterStores", true,
@@ -188,7 +200,6 @@ namespace CnoCustomMfd
                 return;
 
             menu.Update();
-            MouseAimHud.EndFrame();
             CockpitPatches.Refresh();
             if (toggleKey.Value.MainKey != KeyCode.None && toggleKey.Value.IsDown() &&
                 !NuclearOption.MissionEditorScripts.InputFieldChecker.InsideInputField)
@@ -198,23 +209,35 @@ namespace CnoCustomMfd
             var aircraft = CockpitPatches.ViewAircraft;
             var state = camera ? camera.currentState : null;
             bool supportedView = state != null && state == camera.cockpitState;
-            if (state != null && showInThirdPerson.Value &&
+            bool external = false;
+            if (state != null &&
                 (state == camera.chaseState || state == camera.orbitState || state == camera.TVState) &&
-                GameManager.GetLocalAircraft(out var localAircraft) && camera.followingUnit == localAircraft)
+                GameManager.GetLocalAircraft(out var localAircraft) && localAircraft && camera.followingUnit == localAircraft)
             {
                 aircraft = localAircraft;
-                supportedView = true;
+                external = true;
+                supportedView = showInThirdPerson.Value;
             }
 
-            bool show = floatingEnabled.Value && sessionVisible && CnoEvilConfig.IsModActive &&
-                aircraft && !aircraft.disabled && supportedView;
+            // Both leaderboard HUD controls change enabled. A camera switch can
+            // deactivate the GameObject without changing the player's choice.
+            var physical = PhysicalHUDRoot.i;
+            bool hudHidden = physical && !physical.enabled;
+            ThirdPersonHud.Sync(external && hudHidden);
+            MouseAimHud.EndFrame();
+            bool show = WindowsVisible(floatingEnabled.Value, sessionVisible, supportedView, hudHidden) &&
+                CnoEvilConfig.IsModActive && aircraft && !aircraft.disabled;
             display.Update(aircraft, show, opacity.Value);
         }
+
+        internal static bool WindowsVisible(bool enabled, bool sessionVisible, bool supportedView, bool hudHidden) =>
+            enabled && sessionVisible && supportedView && !hudHidden;
 
         private void OnDestroy()
         {
             if (Instance != this)
                 return;
+            ThirdPersonHud.Sync(false);
             display?.Dispose();
             MouseAimHud.Dispose();
             harmony?.UnpatchSelf();

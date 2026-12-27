@@ -20,6 +20,7 @@ namespace CnoCustomMfd
         private readonly Transform owner;
         private readonly PageSettings[] settings;
         private readonly LayoutEditor editor;
+        private readonly DisplayRanges ranges;
         private readonly ManualLogSource log;
         private readonly PageWindow[] windows;
         private Aircraft aircraft;
@@ -27,11 +28,12 @@ namespace CnoCustomMfd
         private CanvasGroup group;
         private TacScreenPortalMFD host;
 
-        internal FloatingDisplay(Transform owner, PageSettings[] settings, LayoutEditor editor, ManualLogSource log)
+        internal FloatingDisplay(Transform owner, PageSettings[] settings, LayoutEditor editor, DisplayRanges ranges, ManualLogSource log)
         {
             this.owner = owner;
             this.settings = settings;
             this.editor = editor;
+            this.ranges = ranges;
             this.log = log;
             windows = new PageWindow[settings.Length];
         }
@@ -70,7 +72,7 @@ namespace CnoCustomMfd
 
                 if (windows[i] == null)
                     windows[i] = new PageWindow(host, i, log);
-                windows[i].Update(type, editor.Bounds(i), editor.Dragging);
+                windows[i].Update(type, editor.Bounds(i), editor.Dragging, ranges);
             }
         }
 
@@ -132,6 +134,7 @@ namespace CnoCustomMfd
             private FloatingPage shown;
             private float logicalWidth;
             private float nextTick;
+            private float autoRadarKm;
             private bool failed;
 
             internal PageWindow(TacScreenPortalMFD host, int index, ManualLogSource log)
@@ -141,7 +144,7 @@ namespace CnoCustomMfd
                 rect = NewRect("CNO floating window " + (index + 1), HostCanvas(host).transform);
             }
 
-            internal void Update(FloatingPage type, Rect bounds, bool dragging)
+            internal void Update(FloatingPage type, Rect bounds, bool dragging, DisplayRanges ranges)
             {
                 float width = Mathf.Max(1, bounds.width * Screen.width);
                 float height = Mathf.Max(1, bounds.height * Screen.height);
@@ -161,9 +164,10 @@ namespace CnoCustomMfd
                         Build(type, requestedWidth);
                     float scale = Mathf.Min(width / logicalWidth, height / LogicalHeight);
                     content.localScale = new Vector3(scale, scale, 1);
+                    bool refresh = ranges.Apply(type, page, autoRadarKm);
 
                     float now = Time.time;
-                    if (now >= nextTick)
+                    if (refresh || now >= nextTick)
                     {
                         nextTick = now + 0.1f;
                         page?.Tick(now);
@@ -221,9 +225,13 @@ namespace CnoCustomMfd
                     if (page == null)
                         throw new InvalidOperationException("CNO did not supply this page.");
                     page.SetVisible(true);
-                    if (previous != null)
+                    // Range pages use our settings. OnShow determines the radar
+                    // default for this aircraft before any manual override.
+                    if (previous != null && !(page is PortalPageRadar) && !(page is PortalPagePlan))
                         page.TakeState(previous);
                     page.OnShow();
+                    if (type == FloatingPage.RADAR)
+                        autoRadarKm = page.RangeState;
                 }
                 finally
                 {
