@@ -23,7 +23,7 @@ namespace CnoCustomMfd
     public sealed class Plugin : BaseUnityPlugin
     {
         public const string Id = "com.cnocustommfd.nuclearoption";
-        public const string Version = "1.4.1";
+        public const string Version = "1.4.2";
         private const string CnoVersion = "1.1.7.1";
         internal static Plugin Instance { get; private set; }
 
